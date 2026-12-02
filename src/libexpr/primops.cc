@@ -125,6 +125,49 @@ StringMap EvalState::realiseContext(const NixStringContext & context, StorePathS
             warn("built '%1%' during evaluation due to an import from derivation", drvs.begin()->to_string(*store));
     }
 
+    /* A separate build store gets the .drv closure, builds and sends the outputs back, even
+       when the eval store holds every output already. Read them from the eval store first.
+       An output with no known path (a floating content-addressed one not realised here)
+       still goes to the build store. */
+    if (store != buildStore) {
+        std::vector<std::tuple<const DerivedPath::Built *, OutputName, StorePath>> held;
+        auto holds = [&](const DerivedPath::Built & drv) {
+            auto * opaque = std::get_if<SingleDerivedPath::Opaque>(&drv.drvPath->raw());
+            auto * names = std::get_if<OutputsSpec::Names>(&drv.outputs.raw);
+            if (!opaque || !names)
+                return false;
+            auto outputs = store->queryPartialDerivationOutputMap(opaque->path);
+            for (auto & name : *names) {
+                auto output = outputs.find(name);
+                if (output == outputs.end() || !output->second)
+                    return false;
+                store->addTempRoot(*output->second);
+                if (!store->isValidPath(*output->second))
+                    return false;
+                held.emplace_back(&drv, name, *output->second);
+            }
+            return true;
+        };
+        if (std::all_of(drvs.begin(), drvs.end(), holds)) {
+            for (auto & [drv, outputName, outputPath] : held) {
+                if (maybePathsOut)
+                    maybePathsOut->emplace(outputPath);
+                if (experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
+                    res.insert_or_assign(
+                        DownstreamPlaceholder::fromSingleDerivedPathBuilt(
+                            SingleDerivedPath::Built{
+                                .drvPath = drv->drvPath,
+                                .output = outputName,
+                            })
+                            .render(),
+                        store->printStorePath(outputPath));
+                if (isIFD)
+                    allowClosure(outputPath);
+            }
+            return res;
+        }
+    }
+
     /* Build/substitute the context. */
     std::vector<DerivedPath> buildReqs;
     buildReqs.reserve(drvs.size());
