@@ -167,6 +167,13 @@ std::string_view showType(ValueType type, bool withArticle)
 
 std::string showType(const Value & v)
 {
+    /* Note: `v` may not have been forced, and other threads may be
+       forcing it, so we can't look at the contents of thunks
+       (e.g. to distinguish between thunks and function
+       applications). */
+    if (!v.isFinished())
+        return v.isBlackhole() ? "a black hole" : "a thunk";
+
 // Allow selecting a subset of enum values
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wswitch-enum"
@@ -179,10 +186,6 @@ std::string showType(const Value & v)
         return fmt("the partially applied built-in function '%s'", v.primOpAppPrimOp()->name);
     case tExternal:
         return v.external()->showType();
-    case tThunk:
-        return v.isBlackhole() ? "a black hole" : "a thunk";
-    case tApp:
-        return "a function application";
     default:
         return std::string(showType(v.type()));
     }
@@ -191,6 +194,12 @@ std::string showType(const Value & v)
 
 PosIdx Value::determinePos(const PosIdx pos) const
 {
+    /* This is often called on values that haven't been forced and
+       that other threads may be forcing, so check that it's safe to
+       look at the value. */
+    if (!isFinished())
+        return pos;
+
 // Allow selecting a subset of enum values
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wswitch-enum"
@@ -213,18 +222,18 @@ PosIdx Value::determinePos(const PosIdx pos) const
 template<>
 bool ValueStorage<sizeof(void *)>::isTrivial() const
 {
-    auto p0_ = p0.load(std::memory_order_acquire);
+    auto p0_ = p0Atomic().load(std::memory_order_acquire);
 
     auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
 
     if (pd == pdThunk) {
-        auto p1_ = p1;
+        PackedPointer p1_ = loadP1Speculative(std::memory_order_acquire);
 
         /* `p1` is only valid as a thunk payload if no other thread
            has started forcing the thunk in the meantime, since
            `finish()` overwrites `p1` before it updates `p0`. So check
            that the value is still a thunk. */
-        if (p0.load(std::memory_order_acquire) != p0_)
+        if (p0Atomic().load(std::memory_order_acquire) != p0_)
             /* The thunk is now pending, awaited or finished. */
             return true;
 
@@ -956,6 +965,21 @@ void Value::mkString(std::string_view s, EvalMemory & mem)
     mkStringNoCopy(StringData::make(mem, s));
 }
 
+Value::Value(std::string_view s, EvalMemory & mem)
+    : Value(StringData::make(mem, s))
+{
+}
+
+Value::Value(std::string_view s, const NixStringContext & context, EvalMemory & mem)
+    : Value(StringData::make(mem, s), Value::StringWithContext::Context::fromBuilder(context, mem))
+{
+}
+
+Value::Value(const SourcePath & path, EvalMemory & mem)
+    : Value(Path{.accessor = &*path.accessor, .path = &StringData::make(mem, path.path.abs())})
+{
+}
+
 Value::StringWithContext::Context *
 Value::StringWithContext::Context::fromBuilder(const NixStringContext & context, EvalMemory & mem)
 {
@@ -1027,12 +1051,21 @@ Value * EvalState::getBool(bool b)
     return b ? &Value::vTrue : &Value::vFalse;
 }
 
-static Counter nrThunks;
+NIX_COUNTER(nrThunks);
 
 static inline void mkThunk(Value & v, Env & env, Expr * expr)
 {
     v.mkThunk(&env, expr);
     nrThunks++;
+}
+
+/**
+ * Allocate a thunk for `expr` in `env`.
+ */
+static inline Value * allocThunk(EvalState & state, Env & env, Expr * expr)
+{
+    nrThunks++;
+    return state.allocValue(Value::Thunk{.env = &env, .expr = expr});
 }
 
 void EvalState::mkThunk_(Value & v, Expr * expr)
@@ -1048,10 +1081,13 @@ void EvalState::mkPos(Value & v, PosIdx p)
         auto storePath = store->maybeToStorePath(path->path);
         if (path->accessor == rootFS && storePath)
             // FIXME: only do this for virtual store paths?
-            attrs.alloc(s.file).mkString(
-                path->path.abs(), {NixStringContextElem::Path{.storePath = std::move(storePath->first)}}, mem);
+            attrs.alloc(
+                s.file,
+                path->path.abs(),
+                NixStringContext{NixStringContextElem::Path{.storePath = std::move(storePath->first)}},
+                mem);
         else
-            attrs.alloc(s.file).mkString(path->path.abs(), mem);
+            attrs.alloc(s.file, path->path.abs(), mem);
         makePositionThunks(*this, p, attrs.alloc(s.line), attrs.alloc(s.column));
         v.mkAttrs(attrs);
     } else
@@ -1129,9 +1165,7 @@ void EvalState::mkSingleDerivedPathString(const SingleDerivedPath & p, Value & v
 
 Value * Expr::maybeThunk(EvalState & state, Env & env)
 {
-    Value * v = state.allocValue();
-    mkThunk(*v, env, this);
-    return v;
+    return allocThunk(state, env, this);
 }
 
 Value * ExprVar::maybeThunk(EvalState & state, Env & env)
@@ -1168,6 +1202,15 @@ Value * ExprPath::maybeThunk(EvalState & state, Env & env)
 {
     state.nrAvoided++;
     return &v;
+}
+
+Value * ExprLambda::maybeThunk(EvalState & state, Env & env)
+{
+    /* A thunk for a lambda would hold the same environment and
+       expression as the lambda value that it evaluates to, so create
+       the latter right away. */
+    state.nrAvoided++;
+    return state.allocValue(Value::Lambda{.env = &env, .fun = this});
 }
 
 namespace {
@@ -1242,8 +1285,7 @@ void EvalState::evalFile(const SourcePath & path, Value & v, bool mustBeTrivial)
         *resolvedPath,
         RootValue(nullptr),
         [&](auto & i) {
-            vExpr = allocValue();
-            vExpr->mkThunk(&baseEnv, &expr);
+            vExpr = allocValue(Value::Thunk{.env = &baseEnv, .expr = &expr});
             *i.second = vExpr;
         },
         [&](auto & i) { vExpr = *i.second; });
@@ -1358,34 +1400,42 @@ Env * ExprAttrs::buildInheritFromEnv(EvalState & state, Env & up)
 
 void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
 {
-    auto bindings = state.buildBindings(attrs->size() + dynamicAttrs->size());
     auto dynamicEnv = &env;
     bool sort = false;
+
+    /* For a `rec` set: the environment that contains its attributes,
+       and the attributes of its `__overrides` attribute, if any. */
+    Env * recEnv = nullptr;
+    const Bindings * overridesAttrs = nullptr;
+
+    /* Note: we don't know how many attributes the set will have until
+       the names of the dynamic attributes have been evaluated (since
+       those that evaluate to `null` are skipped), so the `Bindings`
+       is only allocated after that. This matters because Nixpkgs uses
+       `${if cond then "name" else null} = ...` a lot. */
 
     if (recursive) {
         /* Create a new environment that contains the attributes in
            this `rec'. */
-        Env & env2(state.mem.allocEnv(attrs->size()));
+        Env & env2(state.mem.allocEnv(defs.size()));
         env2.up = &env;
-        dynamicEnv = &env2;
+        dynamicEnv = recEnv = &env2;
         Env * inheritEnv = inheritFromExprs ? buildInheritFromEnv(state, env2) : nullptr;
 
-        AttrDefs::iterator overrides = attrs->find(state.s.overrides);
-        bool hasOverrides = overrides != attrs->end();
+        auto overrides = findDef(state.s.overrides);
+        bool hasOverrides = overrides != nullptr;
 
         /* The recursive attributes are evaluated in the new
            environment, while the inherited attributes are evaluated
            in the original environment. */
         Displacement displ = 0;
-        for (auto & i : *attrs) {
+        for (auto & def : defs) {
             Value * vAttr;
-            if (hasOverrides && i.second.kind != AttrDef::Kind::Inherited) {
-                vAttr = state.allocValue();
-                mkThunk(*vAttr, *i.second.chooseByKind(&env2, &env, inheritEnv), i.second.e);
+            if (hasOverrides && def.kind != AttrDef::Kind::Inherited) {
+                vAttr = allocThunk(state, *def.chooseByKind(&env2, &env, inheritEnv), def.e);
             } else
-                vAttr = i.second.e->maybeThunk(state, *i.second.chooseByKind(&env2, &env, inheritEnv));
+                vAttr = def.e->maybeThunk(state, *def.chooseByKind(&env2, &env, inheritEnv));
             env2.values[displ++] = vAttr;
-            bindings.insert(i.first, vAttr, i.second.pos);
         }
 
         /* If the rec contains an attribute called `__overrides', then
@@ -1397,32 +1447,28 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
            been substituted into the bodies of the other attributes.
            Hence we need __overrides.) */
         if (hasOverrides) {
-            Value * vOverrides = (*bindings.bindings)[overrides->second.displ].value;
+            Value * vOverrides = env2.values[overrides->displ];
             state.forceAttrs(
                 *vOverrides,
                 [&]() { return vOverrides->determinePos(noPos); },
                 "while evaluating the `__overrides` attribute");
-            bindings.grow(state.buildBindings(bindings.capacity() + vOverrides->attrs()->size()));
-            for (auto & i : *vOverrides->attrs()) {
-                AttrDefs::iterator j = attrs->find(i.name);
-                if (j != attrs->end()) {
-                    (*bindings.bindings)[j->second.displ] = i;
-                    env2.values[j->second.displ] = i.value;
-                } else
-                    bindings.push_back(i);
-            }
-            sort = true;
+            overridesAttrs = vOverrides->attrs();
+            for (auto & i : *overridesAttrs)
+                if (auto j = findDef(i.name))
+                    env2.values[j->displ] = i.value;
         }
     }
 
-    else {
-        Env * inheritEnv = inheritFromExprs ? buildInheritFromEnv(state, env) : nullptr;
-        for (auto & i : *attrs)
-            bindings.insert(
-                i.first, i.second.e->maybeThunk(state, *i.second.chooseByKind(&env, &env, inheritEnv)), i.second.pos);
-    }
+    /* Evaluate the names of the dynamic attributes. Dynamic attrs
+       apply *after* rec and __overrides. */
+    struct DynamicAttr
+    {
+        Symbol name;
+        const DynamicAttrDef * def;
+    };
 
-    /* Dynamic attrs apply *after* rec and __overrides. */
+    boost::container::small_vector<DynamicAttr, 8> dynamics;
+
     for (auto & i : *dynamicAttrs) {
         Value nameVal;
         i.nameExpr->eval(state, *dynamicEnv, nameVal);
@@ -1431,27 +1477,67 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
             continue;
         state.forceStringNoCtx(nameVal, i.pos, "while evaluating the name of a dynamic attribute");
         auto nameSym = state.symbols.create(nameVal.string_view());
-        if (sort)
-            // FIXME: inefficient
-            bindings.bindings->sort();
-        if (auto j = bindings.bindings->get(nameSym))
+
+        /* Check for duplicates here, rather than when inserting into
+           the `Bindings`, so that the error is thrown before the
+           names of later dynamic attributes are evaluated. */
+        auto prevPos = [&]() -> std::optional<PosIdx> {
+            if (overridesAttrs)
+                if (auto j = overridesAttrs->get(nameSym))
+                    return j->pos;
+            if (auto j = findDef(nameSym))
+                return j->pos;
+            for (auto & d : dynamics)
+                if (d.name == nameSym)
+                    return d.def->pos;
+            return std::nullopt;
+        }();
+        if (prevPos)
             state
                 .error<EvalError>(
-                    "dynamic attribute '%1%' already defined at %2%", state.symbols[nameSym], state.positions[j->pos])
+                    "dynamic attribute '%1%' already defined at %2%", state.symbols[nameSym], state.positions[*prevPos])
                 .atPos(i.pos)
                 .withFrame(env, *this)
                 .debugThrow();
 
-        i.valueExpr->setName(nameSym);
-        /* Keep sorted order so find can catch duplicates */
-        bindings.insert(nameSym, i.valueExpr->maybeThunk(state, *dynamicEnv), i.pos);
+        dynamics.push_back({nameSym, &i});
+    }
+
+    /* Now that we know the size of the set, build it. */
+    auto bindings = state.buildBindings(defs.size() + (overridesAttrs ? overridesAttrs->size() : 0) + dynamics.size());
+
+    if (recEnv) {
+        Displacement displ = 0;
+        for (auto & def : defs)
+            bindings.insert(def.name, recEnv->values[displ++], def.pos);
+
+        if (overridesAttrs) {
+            for (auto & i : *overridesAttrs) {
+                if (auto j = findDef(i.name))
+                    (*bindings.bindings)[j->displ] = i;
+                else
+                    bindings.push_back(i);
+            }
+            sort = true;
+        }
+    }
+
+    else {
+        Env * inheritEnv = inheritFromExprs ? buildInheritFromEnv(state, env) : nullptr;
+        for (auto & def : defs)
+            bindings.insert(def.name, def.e->maybeThunk(state, *def.chooseByKind(&env, &env, inheritEnv)), def.pos);
+    }
+
+    for (auto & d : dynamics) {
+        d.def->valueExpr->setName(d.name);
+        bindings.insert(d.name, d.def->valueExpr->maybeThunk(state, *dynamicEnv), d.def->pos);
         sort = true;
     }
 
     /* Empty attrsets share the static Bindings::emptyBindings, which we
        must not write to: apart from being a data race, it causes false
        sharing on emptyBindings' cache line (which may also hold other hot
-       globals such as Counter::enabled) between all evaluator threads. */
+       globals) between all evaluator threads. */
     if (bindings.bindings != &Bindings::emptyBindings)
         bindings.bindings->pos = pos;
 
@@ -1462,7 +1548,7 @@ void ExprLet::eval(EvalState & state, Env & env, Value & v)
 {
     /* Create a new environment that contains the attributes in this
        `let'. */
-    Env & env2(state.mem.allocEnv(attrs->attrs->size()));
+    Env & env2(state.mem.allocEnv(attrs->defs.size()));
     env2.up = &env;
 
     Env * inheritEnv = attrs->inheritFromExprs ? attrs->buildInheritFromEnv(state, env2) : nullptr;
@@ -1471,9 +1557,8 @@ void ExprLet::eval(EvalState & state, Env & env, Value & v)
        while the inherited attributes are evaluated in the original
        environment. */
     Displacement displ = 0;
-    for (auto & i : *attrs->attrs) {
-        env2.values[displ++] = i.second.e->maybeThunk(state, *i.second.chooseByKind(&env2, &env, inheritEnv));
-    }
+    for (auto & def : attrs->defs)
+        env2.values[displ++] = def.e->maybeThunk(state, *def.chooseByKind(&env2, &env, inheritEnv));
 
     if (state.debugRepl) {
         auto dts = makeDebugTraceStacker(state, *this, env2, getPos(), "while evaluating a '%1%' expression", "let");
@@ -1787,8 +1872,7 @@ static void addLambdaCallTrace(EvalState & state, Error & e, ExprLambda & lambda
 static void makeAppChain(EvalState & state, Value & vCur, std::span<Value *> args, Value & vRes)
 {
     for (auto arg : args) {
-        auto fun2 = state.allocValue();
-        *fun2 = vCur;
+        auto fun2 = state.allocValue(vCur);
         vCur.reset();
         vCur.mkPrimOpApp(fun2, arg);
     }
@@ -1839,8 +1923,7 @@ static void callFunctor(EvalState & state, Value & vCur, const Attr & functor, V
     /* 'vCur' may be allocated on the stack of the calling function, but
        for functors we may keep a reference, so heap-allocate a copy and
        use that instead. */
-    Value * args2[] = {state.allocValue(), arg};
-    *args2[0] = vCur;
+    Value * args2[] = {state.allocValue(vCur), arg};
     vCur.reset();
     try {
         state.callFunction(*functor.value, args2, vCur, functor.pos);
@@ -2094,7 +2177,7 @@ https://nix.dev/manual/nix/stable/language/syntax.html#functions.)",
         }
     }
 
-    [[gnu::musttail]] return callFunction(fun, allocValue()->mkAttrs(attrs), res, pos);
+    [[gnu::musttail]] return callFunction(fun, *allocValue(attrs.finish()), res, pos);
 }
 
 void ExprWith::eval(EvalState & state, Env & env, Value & v)
@@ -2182,6 +2265,101 @@ void ExprOpImpl::eval(EvalState & state, Env & env, Value & v)
         || state.evalBool(env, e2, pos, "in the right operand of the IMPL (->) operator"));
 }
 
+/**
+ * Return the number of attributes that occur in both `a` and `b`.
+ */
+static size_t countCommonAttrs(const Bindings & a, const Bindings & b)
+{
+    size_t count = 0;
+
+    auto & small = a.size() <= b.size() ? a : b;
+    auto & large = a.size() <= b.size() ? b : a;
+
+    /* If one set is much smaller than the other, look up each of its
+       attributes in the other set, which is O(|small| * log(|large|)).
+       Otherwise do a simultaneous scan of both sets, which is
+       O(|small| + |large|). */
+    if (small.size() * 16 <= large.size()) {
+        for (auto & attr : small)
+            if (large.get(attr.name))
+                ++count;
+    } else {
+        std::set_intersection(
+            a.begin(),
+            a.end(),
+            b.begin(),
+            b.end(),
+            boost::make_function_output_iterator([&]([[maybe_unused]] auto && _) { ++count; }));
+    }
+
+    return count;
+}
+
+/**
+ * Store in `v` the result of `v1 // v2` by merging the attributes of
+ * `v1` and `v2` into a new set. Both must be non-empty attribute
+ * sets. Returns the number of attributes copied.
+ *
+ * This is not part of `ExprOpUpdate::eval()` because that function is
+ * recursive (via the evaluation of its operands), so we don't want
+ * the iterators used here to be part of its stack frame.
+ */
+[[gnu::noinline]]
+static size_t mergeBindings(EvalState & state, Value & v1, Value & v2, Value & v)
+{
+    const Bindings & bindings1 = *v1.attrs();
+    const Bindings & bindings2 = *v2.attrs();
+
+    /* Count the attributes that occur in both sets, so that we can
+       allocate a result of exactly the right size. Since the sum of
+       the sizes can be a gross overestimate (e.g. when updating a
+       package set with an almost equal one), this is worth the extra
+       pass. */
+    auto nrCommon = countCommonAttrs(bindings1, bindings2);
+
+    if (nrCommon == bindings1.size()) {
+        /* Every attribute in the first set is overridden by the
+           second set, so the result is the second set. */
+        v = v2;
+        return 0;
+    }
+
+    auto attrs = state.buildBindings(bindings1.size() + bindings2.size() - nrCommon);
+
+    /* Merge the sets, preferring values from the second set.  Make
+       sure to keep the resulting vector in sorted order. */
+    auto i = bindings1.begin();
+    auto j = bindings2.begin();
+
+    while (i != bindings1.end() && j != bindings2.end()) {
+        if (i->name == j->name) {
+            attrs.insert(*j);
+            ++i;
+            ++j;
+        } else if (i->name < j->name) {
+            attrs.insert(*i);
+            ++i;
+        } else {
+            attrs.insert(*j);
+            ++j;
+        }
+    }
+
+    while (i != bindings1.end()) {
+        attrs.insert(*i);
+        ++i;
+    }
+
+    while (j != bindings2.end()) {
+        attrs.insert(*j);
+        ++j;
+    }
+
+    v.mkAttrs(attrs.alreadySorted());
+
+    return v.attrs()->size();
+}
+
 void ExprOpUpdate::eval(EvalState & state, Env & env, Value & v)
 {
     Value v1, v2;
@@ -2225,40 +2403,7 @@ void ExprOpUpdate::eval(EvalState & state, Env & env, Value & v)
         return;
     }
 
-    auto attrs = state.buildBindings(bindings1.size() + bindings2.size());
-
-    /* Merge the sets, preferring values from the second set.  Make
-       sure to keep the resulting vector in sorted order. */
-    auto i = bindings1.begin();
-    auto j = bindings2.begin();
-
-    while (i != bindings1.end() && j != bindings2.end()) {
-        if (i->name == j->name) {
-            attrs.insert(*j);
-            ++i;
-            ++j;
-        } else if (i->name < j->name) {
-            attrs.insert(*i);
-            ++i;
-        } else {
-            attrs.insert(*j);
-            ++j;
-        }
-    }
-
-    while (i != bindings1.end()) {
-        attrs.insert(*i);
-        ++i;
-    }
-
-    while (j != bindings2.end()) {
-        attrs.insert(*j);
-        ++j;
-    }
-
-    v.mkAttrs(attrs.alreadySorted());
-
-    state.nrOpUpdateValuesCopied += v.attrs()->size();
+    state.nrOpUpdateValuesCopied += mergeBindings(state, v1, v2, v);
 }
 
 void ExprOpConcatLists::eval(EvalState & state, Env & env, Value & v)
@@ -3237,11 +3382,15 @@ bool EvalState::fullGC()
 #endif
 }
 
-bool Counter::enabled = getEnv("NIX_SHOW_STATS").value_or("0") != "0";
+static bool showStats = getEnv("NIX_SHOW_STATS").value_or("0") != "0";
 
 void EvalState::maybePrintStats()
 {
-    if (Counter::enabled) {
+    if (showStats) {
+        /* Join the worker threads, which makes them add their
+           thread-local counter values to the global totals. */
+        executor->shutdown();
+
         // Make the final heap size more deterministic.
 #if NIX_USE_BOEHMGC
         if (!fullGC()) {
@@ -3279,6 +3428,10 @@ void EvalState::printStatistics()
     if (outPath != "-")
         fs.open(outPath, std::fstream::out);
     json topObj = json::object();
+
+    for (auto & [name, value] : getCounters())
+        topObj[json::json_pointer("/" + replaceStrings(std::string(name), ".", "/"))] = value;
+
     topObj["cpuTime"] = cpuTime;
     topObj["time"] = {
         {"cpu", cpuTime},
@@ -3287,53 +3440,22 @@ void EvalState::printStatistics()
         {GC_is_incremental_mode() ? "gcNonIncrementalFraction" : "gcFraction", gcFullOnlyTime / cpuTime},
 #endif
     };
-    topObj["envs"] = {
-        {"number", memstats.nrEnvs.load()},
-        {"elements", memstats.nrValuesInEnvs.load()},
-        {"bytes", bEnvs},
-    };
-    topObj["nrExprs"] = Expr::nrExprs.load();
-    topObj["list"] = {
-        {"elements", memstats.nrListElems.load()},
-        {"bytes", bLists},
-        {"concats", nrListConcats.load()},
-    };
-    topObj["values"] = {
-        {"number", memstats.nrValues.load()},
-        {"bytes", bValues},
-    };
+    topObj["envs"]["bytes"] = bEnvs;
+    topObj["list"]["bytes"] = bLists;
+    topObj["values"]["bytes"] = bValues;
     topObj["symbols"] = {
         {"number", symbols.size()},
         {"bytes", symbols.totalSize()},
     };
-    topObj["sets"] = {
-        {"number", memstats.nrAttrsets.load()},
-        {"bytes", bAttrsets},
-        {"elements", memstats.nrAttrsInAttrsets.load()},
-    };
+    topObj["sets"]["bytes"] = bAttrsets;
     topObj["sizes"] = {
         {"Env", sizeof(Env)},
         {"Value", sizeof(Value)},
         {"Bindings", sizeof(Bindings)},
         {"Attr", sizeof(Attr)},
     };
-    topObj["nrOpUpdates"] = nrOpUpdates.load();
-    topObj["nrOpUpdateValuesCopied"] = nrOpUpdateValuesCopied.load();
-    topObj["nrThunks"] = nrThunks.load();
-    topObj["nrThunksAwaited"] = nrThunksAwaited.load();
-    topObj["nrThunksAwaitedSlow"] = nrThunksAwaitedSlow.load();
-    topObj["nrSpuriousWakeups"] = nrSpuriousWakeups.load();
-    topObj["maxWaiting"] = maxWaiting.load();
+    /* Overwrite the counter value (in microseconds) with seconds. */
     topObj["waitingTime"] = microsecondsWaiting / (double) 1000000;
-    topObj["nrFibersSpawned"] = executor->nrFibersSpawned.load();
-    topObj["nrFiberWakeups"] = executor->nrFiberWakeups.load();
-    topObj["maxSuspendedFibers"] = executor->maxSuspendedFibers.load();
-    topObj["maxLiveFibers"] = executor->maxLiveFibers.load();
-    topObj["nrFiberStacksAllocated"] = executor->nrFiberStacksAllocated.load();
-    topObj["nrAvoided"] = nrAvoided.load();
-    topObj["nrLookups"] = nrLookups.load();
-    topObj["nrPrimOpCalls"] = nrPrimOpCalls.load();
-    topObj["nrFunctionCalls"] = nrFunctionCalls.load();
 #if NIX_USE_BOEHMGC
     topObj["gc"] = {
         {"heapSize", heapSize},
