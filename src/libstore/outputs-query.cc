@@ -22,6 +22,40 @@ using ResolveCache = boost::unordered_flat_map<StorePath, std::pair<Derivation, 
  */
 using RealisationCache = boost::unordered_flat_map<DrvOutput, std::optional<StorePath>>;
 
+/**
+ * Run `query` on the store that holds `drvPath`.
+ *
+ * A dynamic derivation's `.drv` is a build output, so the build store can
+ * hold it while the eval store does not. `DerivationTrampolineGoal` reads
+ * either store for that reason. The eval store answers first, and its error
+ * stands when the build store lacks the path too.
+ */
+template<typename F>
+static auto queryHoldingStore(Store & store, Store & evalStore, const StorePath & drvPath, F && query)
+    -> decltype(query(evalStore))
+{
+    try {
+        return query(evalStore);
+    } catch (InvalidPath &) {
+        if (&evalStore == &store || !store.isValidPath(drvPath))
+            throw;
+    }
+    return query(store);
+}
+
+/**
+ * Root a `.drv` that a build produced before anything reads it.
+ *
+ * Nothing else names it: the derivations that use it name the derivation
+ * that produced it. `DerivationTrampolineGoal` roots it the same way.
+ */
+static void addProducedTempRoot(Store & store, Store & evalStore, const StorePath & drvPath)
+{
+    evalStore.addTempRoot(drvPath);
+    if (&evalStore != &store)
+        store.addTempRoot(drvPath);
+}
+
 /* Forward declaration so resolveSingleDerivedPath can call it. */
 static std::optional<StorePath> deepQueryPartialDerivationOutputImpl(
     Store & store,
@@ -57,8 +91,11 @@ static std::optional<StorePath> resolveSingleDerivedPath(
                     resolveSingleDerivedPath(store, *built.drvPath, evalStore_, queryRealisation, cache, resCache);
                 if (!innerPath)
                     return std::nullopt;
-                return deepQueryPartialDerivationOutputImpl(
+                auto outPath = deepQueryPartialDerivationOutputImpl(
                     store, *innerPath, built.output, evalStore_, queryRealisation, cache, resCache);
+                if (outPath)
+                    addProducedTempRoot(store, evalStore_ ? *evalStore_ : store, *outPath);
+                return outPath;
             },
         },
         path.raw());
@@ -88,7 +125,8 @@ static std::pair<Derivation, StorePath> resolveDerivation(
 
     auto & evalStore = evalStore_ ? *evalStore_ : store;
 
-    Derivation drv = evalStore.readInvalidDerivation(drvPath);
+    Derivation drv =
+        queryHoldingStore(store, evalStore, drvPath, [&](Store & s) { return s.readInvalidDerivation(drvPath); });
     if (shouldResolve(drv)) {
         /* Without a custom queryRealisation, we could just use
            tryResolve(drv, store, &evalStore). But we need to use the
@@ -162,7 +200,9 @@ static std::optional<StorePath> deepQueryPartialDerivationOutputImpl(
 {
     auto & evalStore = evalStore_ ? *evalStore_ : store;
 
-    auto staticResult = evalStore.queryStaticPartialDerivationOutput(drvPath, outputName);
+    auto staticResult = queryHoldingStore(store, evalStore, drvPath, [&](Store & s) {
+        return s.queryStaticPartialDerivationOutput(drvPath, outputName);
+    });
     if (staticResult || !experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
         return staticResult;
 
@@ -203,7 +243,8 @@ std::map<std::string, std::optional<StorePath>> deepQueryPartialDerivationOutput
     if (!queryRealisation)
         queryRealisation = [&store](const DrvOutput & o) { return store.queryRealisation(o); };
 
-    auto outputs = evalStore.queryStaticPartialDerivationOutputMap(drvPath);
+    auto outputs = queryHoldingStore(
+        store, evalStore, drvPath, [&](Store & s) { return s.queryStaticPartialDerivationOutputMap(drvPath); });
 
     if (!experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
         return outputs;
