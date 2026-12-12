@@ -403,6 +403,13 @@ StorePath resolveDerivedPath(Store & store, const SingleDerivedPath & req, Store
                 auto outPath = deepQueryPartialDerivationOutput(store, drvPath, bfd.output, evalStore_);
                 if (!outPath)
                     throw MissingRealisation(store, *bfd.drvPath, drvPath, bfd.output);
+                /* The output can be a `.drv` a build produced, which nothing else
+                   roots. Root it before anything reads it, as
+                   `DerivationTrampolineGoal` does. */
+                auto & evalStore = evalStore_ ? *evalStore_ : store;
+                evalStore.addTempRoot(*outPath);
+                if (&evalStore != &store)
+                    store.addTempRoot(*outPath);
                 return *outPath;
             },
         },
